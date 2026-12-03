@@ -648,7 +648,7 @@ function mensajeErrorGuardado(){
 // IMPORTANTE: si la lectura falla, se LANZA un error (no se devuelve null).
 // Antes, una lectura fallida devolvía null → se interpretaba como "lista vacía" → y al guardar
 // se sobrescribía la hoja con esa lista vacía, borrando la información de todos.
-async function storageGet(key){
+async function storageGetCrudo(key){
   let ultimoError;
   for(let intento=0; intento<3; intento++){
     try{
@@ -663,16 +663,15 @@ async function storageGet(key){
   console.error('storage get failed', key, ultimoError);
   throw new Error('No se pudo leer "'+key+'" de Google Sheets');
 }
-async function storageSet(key, value){
-  const tam = JSON.stringify(value).length;
-  if(tam > 45000) console.warn('⚠️ "'+key+'" mide '+tam+' caracteres; una celda de Google Sheets admite máximo 50.000. Si el Apps Script lo guarda en una sola celda, se cortará.');
+async function storageSetCrudo(key, valueStr){
   const intentar = async () => {
     const res = await fetch(SCRIPT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // evita preflight CORS
-      body: JSON.stringify({ action: 'set', key, value: JSON.stringify(value) })
+      body: JSON.stringify({ action: 'set', key, value: valueStr })
     });
     const data = await res.json();
+    if(!data.ok) console.error('Google Sheets rechazó el guardado de', key, data);
     return !!data.ok;
   };
   try{ return await intentar(); }
@@ -682,6 +681,35 @@ async function storageSet(key, value){
     catch(e2){ console.error('storage set failed', key, e2); return false; }
   }
 }
+// Una celda de Google Sheets admite máximo 50.000 caracteres. Los valores más largos
+// (el catálogo acumulado de motos crece cada día) se parten en varias celdas:
+//   clave            → {"__partes": n, "v": "<versión>"}
+//   clave::parte0..n → {"v": "<versión>", "d": "<trozo de texto>"}
+// Las partes se leen y guardan UNA POR UNA para no saturar el Apps Script.
+const TAM_PARTE = 30000; // al guardarse, las comillas se escapan y el texto crece ~20%
+async function storageGet(key){
+  for(let intento=0; intento<3; intento++){
+    const data = await storageGetCrudo(key);
+    if(!data || typeof data!=='object' || Array.isArray(data) || !data.__partes) return data;
+    const partes = [];
+    for(let i=0;i<data.__partes;i++) partes.push(await storageGetCrudo(key+'::parte'+i));
+    if(partes.every(p=> p && p.v===data.v && typeof p.d==='string')) return JSON.parse(partes.map(p=>p.d).join(''));
+    await sleep(800); // alguien estaba guardando al mismo tiempo: volver a leer
+  }
+  throw new Error('No se pudo leer "'+key+'" completo de Google Sheets');
+}
+async function storageSet(key, value){
+  const str = JSON.stringify(value);
+  if(str.length <= TAM_PARTE) return storageSetCrudo(key, str);
+  const v = Date.now().toString(36) + Math.random().toString(36).slice(2,6);
+  const n = Math.ceil(str.length / TAM_PARTE);
+  // primero las partes y al final el índice, para que nadie lea un índice con partes a medio guardar
+  for(let i=0;i<n;i++){
+    if(!(await storageSetCrudo(key+'::parte'+i, JSON.stringify({v, d: str.slice(i*TAM_PARTE, (i+1)*TAM_PARTE)})))) return false;
+  }
+  return storageSetCrudo(key, JSON.stringify({__partes:n, v}));
+}
+
 async function getCitasDeFecha(fecha){
   const data = await storageGet('citas:'+fecha);
   return data || [];
@@ -726,20 +754,43 @@ let masterAcumuladoCache = null;
 async function getMasterAcumulado(){
   if(masterAcumuladoCache) return masterAcumuladoCache;
   const data = await storageGet('master_acumulado');
-  // si quedó guardado en el formato por partes de una versión posterior, se ignora (no rompe el agendamiento)
   masterAcumuladoCache = (data && Array.isArray(data.rows)) ? data : {rows: []};
   return masterAcumuladoCache;
 }
+// Devuelve true si el catálogo quedó guardado en Google Sheets.
 async function actualizarMasterAcumulado(nuevasRows){
   masterAcumuladoCache = null; // forzar lectura fresca
   const acumulado = await getMasterAcumulado();
   const map = {};
+  // UNA sola vez: recuperar motos de bases de días anteriores que se quedaron por fuera del catálogo
+  // cuando éste llenó la celda. Se marca ANTES de empezar (para que nunca se repita) y se lee
+  // una fecha a la vez (para no saturar el Apps Script).
+  const yaRecuperado = await storageGetCrudo('master_acumulado_recuperado_v2').catch(()=>true);
+  if(!yaRecuperado){
+    await storageSetCrudo('master_acumulado_recuperado_v2', JSON.stringify(true));
+    for(let i=60; i>=0; i--){
+      const d = new Date(); d.setDate(d.getDate()-i);
+      const m = await storageGet('master:'+todayStr(d)).catch(()=>null);
+      (m && m.rows || []).forEach(r=>{ if(r.motor) map[r.motor.trim().toUpperCase()] = r; });
+    }
+  }
   acumulado.rows.forEach(r=>{ if(r.motor) map[r.motor.trim().toUpperCase()] = r; });
   nuevasRows.forEach(r=>{ if(r.motor) map[r.motor.trim().toUpperCase()] = r; });
   const merged = {rows: Object.values(map)};
-  await storageSet('master_acumulado', merged);
+  const ok = await storageSet('master_acumulado', merged);
   masterAcumuladoCache = merged;
-  return merged;
+  return ok;
+}
+
+// ¿El motor aparece en alguna base cargada? Revisa el catálogo y, por si éste quedó
+// desactualizado, también la base de la fecha de la cita y la de hoy.
+async function motorEstaAlistado(fecha, motor){
+  const acumulado = await getMasterAcumulado();
+  if(lookupMotorEnMaster(acumulado, motor)) return true;
+  for(const f of new Set([fecha, todayStr()])){
+    if(lookupMotorEnMaster(await getMasterDeFecha(f), motor)) return true;
+  }
+  return acumulado.rows.length===0; // si aún no hay ninguna base cargada, no se bloquea
 }
 
 function lookupMotorEnMaster(masterObj, motor){
@@ -1170,8 +1221,7 @@ document.getElementById('btnAgendar').addEventListener('click', async ()=>{
     poblarSelectHoras('agHora', agendaFecha, citasExist, null);
     return;
   }
-  const acumuladoAgendar = await getMasterAcumulado();
-  if(acumuladoAgendar.rows.length>0 && !lookupMotorEnMaster(acumuladoAgendar, motor)){
+  if(!(await motorEstaAlistado(agendaFecha, motor))){
     fb.className='feedback err';
     fb.textContent = '🚫 Moto sin alistar: el motor ' + motor + ' no aparece en ninguna base cargada hasta ahora. Aún no se puede agendar — repórtalo a la persona encargada.';
     btn.disabled=false; btn.textContent='Agendar';
@@ -1344,8 +1394,7 @@ document.getElementById('modalGuardar').addEventListener('click', async ()=>{
 
   const citasOrigenActuales = (nuevaFecha===modalFechaOrigen) ? citasDestinoActuales : await getCitasDeFecha(modalFechaOrigen);
   const citaMovida = citasOrigenActuales.find(c=>c.id===modalCitaId);
-  const acumuladoReagendar = citaMovida ? await getMasterAcumulado() : null;
-  if(citaMovida && acumuladoReagendar && acumuladoReagendar.rows.length>0 && !lookupMotorEnMaster(acumuladoReagendar, citaMovida.motor)){
+  if(citaMovida && !(await motorEstaAlistado(nuevaFecha, citaMovida.motor))){
     fb.className='feedback err';
     fb.textContent = '🚫 Moto sin alistar: el motor ' + citaMovida.motor + ' no aparece en ninguna base cargada hasta ahora. Repórtalo a la persona encargada antes de reagendar.';
     btn.disabled=false; btn.textContent='Guardar';
@@ -1480,7 +1529,8 @@ function renderColumnMap(){
 
     const ok = await setMasterDeFecha(fecha, {rows});
     if(!ok){ fb.className='feedback err'; fb.textContent=mensajeErrorGuardado(); return; }
-    await actualizarMasterAcumulado(rows);
+    const okAcumulado = await actualizarMasterAcumulado(rows);
+    if(!okAcumulado){ fb.className='feedback err'; fb.textContent='La base del día se guardó, pero el catálogo de motos no se pudo actualizar. Intenta cargar el archivo de nuevo.'; return; }
 
     const citas = await getCitasDeFecha(fecha);
     if(citas.length){
